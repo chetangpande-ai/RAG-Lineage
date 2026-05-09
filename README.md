@@ -1,0 +1,562 @@
+# LineageRAG
+
+**Trace every answer back to the source.**
+
+LineageRAG is a production-grade Retrieval-Augmented Generation backend built with Python 3.13 and FastAPI. It combines hybrid retrieval, grounded generation, document versioning, safety checks, caching, observability, and citation-level source lineage with PDF bounding-box highlighting.
+
+**One command to run the full stack:** `docker compose up`
+
+## Architecture
+
+```mermaid
+graph TB
+    Client["Client (curl / SDK / Demo UI)"]
+    App["FastAPI App :8000"]
+    Logfire["Logfire (traces + logs)"]
+
+    subgraph Ingestion
+        ADI["Azure Document Intelligence"]
+        Chunker["Document-Aware Chunker"]
+        DenseEmb["Dense Embeddings (OpenAI)"]
+        SparseEmb["SPLADE v3 Sparse Embeddings (local)"]
+        Qdrant["Qdrant (dense + sparse vectors)"]
+    end
+
+    subgraph Retrieval & Generation
+        Hybrid["Hybrid RRF Fusion"]
+        Reranker["Cohere Rerank (via Bifrost)"]
+        Generator["LLM Generation (MeshAPI via Bifrost)"]
+    end
+
+    subgraph Security
+        Auth["API Key Auth + RBAC (reader / editor / admin)"]
+        ACL["Document ACL (owner_id filter)"]
+        GuardIn["LLM Guard — Input Scan"]
+        GuardOut["LLM Guard — Output Scan"]
+    end
+
+    subgraph Caching
+        Redis["Redis Cache (3 layers)"]
+    end
+
+    subgraph Bifrost["Bifrost AI Gateway (all provider traffic)"]
+        BifrostOpenAI["openai/ → OpenAI API"]
+        BifrostMeshAPI["meshapi/ → MeshAPI (custom provider)"]
+        BifrostCohere["cohere/ → Cohere API"]
+    end
+
+    Client --> App
+    App --> Auth
+    Auth --> GuardIn
+    Auth --> ACL
+    GuardIn --> Redis
+    Redis --> Hybrid
+    ADI --> Chunker --> DenseEmb --> Qdrant
+    Chunker --> SparseEmb --> Qdrant
+    Hybrid --> Reranker --> Generator --> GuardOut
+    GuardOut --> Redis
+    DenseEmb --> BifrostOpenAI
+    Reranker --> BifrostCohere
+    Generator --> BifrostMeshAPI
+    ACL --> Qdrant
+    App --> Logfire
+```
+
+### Stack
+
+| Component | Technology | Purpose |
+|-----------|-----------|---------|
+| API server | FastAPI (async) | REST endpoints |
+| Document parsing | Azure Document Intelligence | Structure + bbox extraction |
+| Chunking | Document-Aware Chunker | Section-bounded, atomic elements, cross-page context |
+| Dense embeddings | OpenAI `text-embedding-3-small` via Bifrost | 1536-dim cosine vectors |
+| Sparse embeddings | SPLADE v3 (local CPU) | Symmetric sparse model for hybrid retrieval |
+| Vector store | Qdrant | Named vectors + RRF fusion |
+| Reranking | Cohere `rerank-english-v3.0` via Bifrost | Cross-encoder re-scoring |
+| Generation | MeshAPI `gpt-5.4` via Bifrost custom provider | Grounded answer synthesis |
+| Auth & RBAC | API key auth, 3 roles (reader/editor/admin) | Role-based endpoint access + document-level ACL |
+| Content safety | LLM Guard sidecar | Input scanning (prompt injection, PII), output groundedness (NLI) |
+| Gateway | Bifrost AI Gateway | Unified gateway for all provider traffic (OpenAI, MeshAPI, Cohere) |
+| Caching | Redis | 3-tier TTL cache |
+| Observability | Logfire + structlog | JSON logs + distributed traces |
+
+## Prerequisites
+
+- Docker + Docker Compose
+- API keys:
+  - [Azure Document Intelligence](https://portal.azure.com/#create/Microsoft.CognitiveServicesFormRecognizer)
+  - [OpenAI](https://platform.openai.com/api-keys) — embeddings via Bifrost
+  - [MeshAPI](https://meshapi.ai) — LLM generation via Bifrost custom provider
+  - [Cohere](https://dashboard.cohere.com/api-keys) — reranking via Bifrost
+  - [Logfire](https://logfire.pydantic.dev/) (free tier works)
+
+## Quickstart
+
+```bash
+# 1. Clone and configure
+cp .env.example .env
+# Edit .env with your API keys
+
+# 2. Start the stack
+docker compose up
+
+# 3. Verify health
+curl http://localhost:8000/health
+
+# 4. Open the demo UI
+http://localhost:8000/demo
+```
+
+## Example: Insurance Policy Q&A
+
+Here's a concrete walkthrough of LineageRAG in action—retrieving and citing specific policy details from a 50-page insurance document.
+
+### Setup
+
+You upload a 50-page travel insurance policy PDF: `travel-insurance-2026.pdf`
+
+**Ingestion:**
+- Azure Document Intelligence extracts structure, tables, and bounding boxes
+- Document-aware chunker respects section boundaries (e.g., "root.coverage", "root.exclusions")
+- Dense + sparse embeddings computed and indexed in Qdrant
+- Points tagged with `version_id="2026-05-09-v1"`, `owner_id=<principal>`, `active=True`
+
+### Query
+
+```bash
+curl -X POST http://localhost:8000/api/v1/query \
+  -H "X-API-Key: reader-test-key-abc123" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "What is the maximum medical evacuation coverage for Asia?",
+    "doc_ids": ["travel-insurance-2026"],
+    "top_k": 5
+  }'
+```
+
+### Execution Pipeline
+
+**1. Auth & Input Guard** — ✓ API key validated, ACL passes, no prompt injection/PII  
+**2. Embedding** — Query converted to dense (OpenAI) + sparse (SPLADE v3) vectors  
+**3. Hybrid Retrieval (RRF)** — Dense + sparse results fused via Reciprocal Rank Fusion  
+**4. Reranking** — Cohere cross-encoder rescores; exact match scores 0.98  
+**5. Generation** — MeshAPI LLM: "The maximum medical evacuation coverage for Asia is $500,000."  
+**6. Output Guard** — ✓ Factual consistency validated via NLI (score 0.96)  
+**7. Response with Citations**
+
+```json
+{
+  "answer": "The maximum medical evacuation coverage for Asia is $500,000.",
+  "citations": [
+    {
+      "doc_id": "travel-insurance-2026",
+      "version_id": "2026-05-09-v1",
+      "page": 15,
+      "section_path": ["root", "coverage", "regional_limits"],
+      "bbox": { "x0": 50, "top": 200, "x1": 500, "bottom": 280 },
+      "chunk_text": "Medical Evacuation Coverage Limits by Region:\n  - Americas: $1,000,000\n  - Europe: $300,000\n  - Asia: $500,000\n  - Africa: $200,000",
+      "chunk_type": "table",
+      "score": 0.98,
+      "score_components": { "dense": 0.91, "sparse": 0.94, "fusion_rrf": 0.92, "rerank": 0.98 }
+    }
+  ],
+  "groundedness_score": 0.96,
+  "timings_ms": { "embed_ms": 50, "retrieve_ms": 145, "rerank_ms": 85, "generate_ms": 230, "guard_output_ms": 1200 },
+  "cache_hit": false
+}
+```
+
+### Why This Matters
+
+**Without LineageRAG:** `{ "answer": "..." }` → No evidence, unverifiable.
+
+**With LineageRAG:** Every citation includes page, bbox, chunk text, and scores → Customer can verify by opening page 15 and visually confirming the exact table cell.
+
+## Demo UI
+
+A lightweight, unauthenticated demo UI is served by the FastAPI app at:
+
+```text
+http://localhost:8000/demo
+```
+
+The UI is intentionally simple and backend-focused:
+
+- Upload a PDF and watch ingestion progress across parsing, chunking, embedding, and indexing.
+- Ask questions against indexed documents.
+- Inspect returned citations with `doc_id`, `version_id`, page, section path, score, bbox, and chunk text.
+- Render the uploaded PDF in the browser and highlight citation bounding boxes when bbox data is available.
+- Show whether a query response was served from Redis answer cache.
+- Link directly to Bifrost and Logfire from the top bar.
+
+PDF preview uses the PDF file selected in the current browser session. If you refresh the page, query/citation metadata still works, but you need to re-select or re-upload the PDF to render the source preview again.
+
+For citation highlights, re-ingest documents after bbox/chunking changes so Qdrant contains overlay-ready citation metadata.
+
+## Docker Commands & Debugging
+
+### Running the Stack
+- **Start all containers in the background (detached mode):**
+  ```bash
+  docker compose up -d
+  ```
+- **Stop all containers gracefully:**
+  ```bash
+  docker compose down
+  ```
+- **Stop containers and completely wipe all persistent data (Qdrant & Redis volumes):**
+  ```bash
+  docker compose down -v
+  ```
+- **Rebuild the FastAPI app image (run this if you modify code or install new packages):**
+  ```bash
+  docker compose up -d --build app
+  ```
+  > **Note on Caching:** `docker compose down` followed by `up` will reuse cached image layers — it does **NOT** re-run `uv sync` inside the container unless you force a rebuild. If you change dependencies and things aren't updating, do a clean build:
+  ```bash
+  docker compose build --no-cache app
+  docker compose up
+  ```
+
+### Running App Locally (Sidecars in Docker)
+To iterate faster without building the Docker image every time, start only sidecars via Compose and run the FastAPI app directly:
+
+```bash
+docker compose up qdrant redis bifrost llm-guard -d
+uv run uvicorn app.api.app:app --reload
+```
+> **Note:** The app reads `.env` for sidecar URLs. When running locally, swap your `_URL` variables to their `localhost` variants (provided as comments in `.env.example`).
+
+### Checking Logs
+- **View logs for all containers (live tail):**
+  ```bash
+  docker compose logs -f
+  ```
+- **View logs for the main FastAPI backend:**
+  ```bash
+  docker compose logs -f app
+  ```
+- **View logs for Bifrost AI Gateway:**
+  ```bash
+  docker compose logs -f bifrost
+  ```
+- **View logs for LLM Guard (security sidecar):**
+  ```bash
+  docker compose logs -f llm-guard
+  ```
+
+### Executing & Inspecting
+- **Check the status and health of all running containers:**
+  ```bash
+  docker compose ps
+  ```
+- **Open a bash shell directly inside the running app container:**
+  ```bash
+  docker compose exec app bash
+  ```
+
+The stack takes ~60s to become healthy. All five services (app, Qdrant, Redis, Bifrost, LLM Guard) must pass health checks before the app accepts traffic.
+
+## API Reference
+
+Interactive docs available at `http://localhost:8000/docs` (Swagger UI).
+
+### `POST /ingest`
+
+Upload a PDF for async ingestion. Returns a `job_id` for polling.
+
+```bash
+curl -X POST http://localhost:8000/ingest \
+  -H "X-API-Key: editor-test-key-def456" \
+  -H "X-Request-Id: $(uuidgen)" \
+  -F "file=@document.pdf" \
+  -F "doc_id=my-doc-1"
+```
+
+Response:
+```json
+{
+  "job_id": "01J...",
+  "doc_id": "my-doc-1",
+  "version_id": "01J..."
+}
+```
+
+### `GET /jobs/{job_id}`
+
+Poll ingestion job status.
+
+```bash
+curl http://localhost:8000/jobs/01J... \
+  -H "X-API-Key: reader-test-key-abc123" \
+  -H "X-Request-Id: $(uuidgen)"
+```
+
+Response:
+```json
+{
+  "job_id": "01J...",
+  "doc_id": "my-doc-1",
+  "version_id": "01J...",
+  "state": "done",
+  "stage": "done",
+  "progress": 100,
+  "error": null
+}
+```
+
+States: `pending` → `running` (stages: `parsing` → `chunking` → `embedding_dense` → `embedding_sparse` → `indexing`) → `done` | `failed`
+
+### `POST /api/v1/query`
+
+Query the RAG pipeline with hybrid retrieval + reranking + grounded generation.
+
+```bash
+curl -X POST http://localhost:8000/api/v1/query \
+  -H "X-API-Key: reader-test-key-abc123" \
+  -H "Content-Type: application/json" \
+  -H "X-Request-Id: $(uuidgen)" \
+  -d '{
+    "query": "What are the caching layers?",
+    "doc_ids": ["my-doc-1"],
+    "top_k": 20,
+    "top_n": 5
+  }'
+```
+
+Response:
+```json
+{
+  "answer": "The system uses three Redis caching layers...",
+  "citations": [
+    {
+      "doc_id": "my-doc-1",
+      "version_id": "01J...",
+      "page": 3,
+      "section_path": ["Introduction", "Architecture"],
+      "bbox": [0.1, 0.2, 0.8, 0.4],
+      "page_bboxes": [
+        {
+          "page": 3,
+          "bbox": [0.1, 0.2, 0.8, 0.4]
+        }
+      ],
+      "chunk_text": "The caching architecture consists of...",
+      "chunk_type": "text",
+      "score": 0.95
+    }
+  ],
+  "request_id": "abc-123",
+  "timings_ms": {
+    "guard_input_ms": 45,
+    "retrieve_ms": 120,
+    "rerank_ms": 85,
+    "generate_ms": 340,
+    "guard_output_ms": 1800
+  },
+  "warnings": [],
+  "cache_hit": false
+}
+```
+
+**Optional filters:**
+- `doc_ids` — restrict retrieval to specific documents
+- `version_ids` — query specific versions (bypasses active filter)
+- `top_k` — candidates from hybrid retrieval (default: 20)
+- `top_n` — final results after reranking (default: 5)
+
+### `PUT /documents/{doc_id}`
+
+Re-ingest a document with a new version. The new version becomes active automatically.
+
+```bash
+curl -X PUT http://localhost:8000/documents/my-doc-1 \
+  -H "X-API-Key: editor-test-key-def456" \
+  -H "X-Request-Id: $(uuidgen)" \
+  -F "file=@document-v2.pdf"
+```
+
+### `DELETE /documents/{doc_id}`
+
+Delete document points from Qdrant.
+
+```bash
+# Soft delete — editor or admin
+curl -X DELETE "http://localhost:8000/documents/my-doc-1?mode=soft" \
+  -H "X-API-Key: editor-test-key-def456"
+
+# Hard delete — admin only
+curl -X DELETE "http://localhost:8000/documents/my-doc-1?mode=hard" \
+  -H "X-API-Key: admin-test-key-ghi789"
+
+# Delete specific version only
+curl -X DELETE "http://localhost:8000/documents/my-doc-1?mode=soft&version_id=01J..." \
+  -H "X-API-Key: editor-test-key-def456"
+```
+
+### `GET /health`
+
+Health check endpoint. Returns `{"status": "ok"}`.
+
+## Document Versioning
+
+All Qdrant points carry `(doc_id, version_id, active)` payload. Default retrieval filters `active == True`.
+
+- **Re-ingest** creates a new version and flips `active` atomically
+- **Soft delete** marks points `active=False` (queryable via explicit `version_ids`)
+- **Hard delete** removes points and bumps a cache epoch to invalidate cached answers
+- Old versions remain queryable by passing `version_ids` in the query request
+
+## Security
+
+### API Key Authentication & RBAC
+
+All endpoints (except `GET /health`, `GET /demo`, `GET /demo/config`) require an `X-API-Key` header. Three roles are supported, hierarchical (admin ⊃ editor ⊃ reader):
+
+| Role | Permitted endpoints |
+|------|-------------------|
+| `reader` | `POST /api/v1/query`, `GET /jobs/{job_id}` |
+| `editor` | reader + `POST /ingest`, `PUT /documents/{doc_id}`, `DELETE /documents/{doc_id}?mode=soft` |
+| `admin` | editor + `DELETE /documents/{doc_id}?mode=hard`, `POST /eval/run` |
+
+Missing key → `401`. Valid key, insufficient role → `403`.
+
+**Seeding keys for local development:**
+
+```bash
+# Start Redis first (or docker compose up redis)
+uv run python scripts/seed_keys.py
+```
+
+This seeds three test keys (`reader-test-key-abc123`, `editor-test-key-def456`, `admin-test-key-ghi789`) into Redis. Edit `scripts/seed_keys.py` to change them.
+
+**Bootstrap an admin key on startup** — set `ADMIN_API_KEY` in `.env`:
+
+```bash
+# Generate a secure key
+python -c "import secrets; print(secrets.token_hex(32))"
+
+# Add to .env
+ADMIN_API_KEY=<generated-key>
+```
+
+The key is seeded into Redis idempotently on every startup.
+
+**Bypass auth for local development** (never in production):
+
+```bash
+AUTH_ENABLED=false
+```
+
+### Document-Level ACL
+
+Each ingested document is tagged with the `owner_id` of the API key that uploaded it (stored in Qdrant payload). At query time:
+
+- `reader` / `editor` — Qdrant filter `owner_id == principal.key_id` applied automatically. Users only see documents they ingested.
+- `admin` — no `owner_id` filter. Sees all documents across all owners.
+
+No extra parameters needed — ACL is enforced transparently based on the API key role.
+
+### LLM Guard Content Scanning
+
+Two-layer scanning via LLM Guard sidecar (CPU inference, lazy model load):
+
+- **Input scanning** (toggle: `LLM_GUARD_INPUT_ENABLED`): Prompt injection detection, token limit enforcement
+- **Output scanning** (toggle: `LLM_GUARD_OUTPUT_ENABLED`): Factual consistency check via NLI (FactualConsistency scanner)
+
+Input block → `400` with error details. Output concern → `warnings` array in response (does not block). Both layers fail-open on timeout or sidecar unavailability.
+
+> LLM Guard NLI inference is slow on CPU (~30–120s). Disable output scanning with `LLM_GUARD_OUTPUT_ENABLED=false` for faster iteration.
+
+## Observability
+
+- **Logfire** — distributed traces with per-stage spans (`parse`, `embed.dense`, `embed.sparse`, `retrieve.hybrid`, `rerank`, `generate`, `guard.input`, `guard.output`, `gateway.embed`, `gateway.chat`)
+- **structlog** — JSON-structured logs with request ID correlation, per-stage timing, hit counts, and score breakdowns
+- Every response includes `timings_ms` for full latency breakdown across all pipeline stages
+- The demo UI links to the configured Logfire project from `/demo/config`
+
+## Configuration
+
+All settings are env-var driven. See `.env.example` for the full list.
+
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `AZURE_DI_ENDPOINT` | Yes | — | Azure DI resource endpoint |
+| `AZURE_DI_KEY` | Yes | — | Azure DI API key |
+| `OPENAI_API_KEY` | Yes | — | OpenAI API key (used by Bifrost for embeddings) |
+| `MESH_API_KEY` | Yes | — | MeshAPI key — read by Bifrost for LLM generation (custom provider) |
+| `COHERE_API_KEY` | Yes | — | Cohere API key — read by Bifrost for reranking |
+| `LOGFIRE_TOKEN` | Yes | — | Logfire token |
+| `HUGGINGFACE_TOKEN` | No | — | HuggingFace token (required for gated SPLADE v3 model) |
+| `BIFROST_URL` | No | `http://localhost:8080` | Bifrost gateway URL |
+| `BIFROST_PUBLIC_URL` | No | — | Browser-visible Bifrost URL shown in the demo UI; falls back to `BIFROST_URL` |
+| `LOGFIRE_URL` | No | `https://logfire-us.pydantic.dev/msaifee/rag-hackathon` | Logfire project link shown in the demo UI |
+| `LLM_GUARD_URL` | No | `http://localhost:8001` | LLM Guard sidecar URL |
+| `QDRANT_URL` | No | `http://localhost:6333` | Qdrant URL |
+| `REDIS_URL` | No | `redis://localhost:6379/0` | Redis URL |
+| `LLM_MODEL` | No | `gpt-5.4` | LLM model for generation |
+| `LLM_PROVIDER` | No | `meshapi` | LLM provider (`meshapi` or `openai`) |
+| `AUTH_ENABLED` | No | `true` | Enable/disable API key auth (set `false` for local dev only) |
+| `ADMIN_API_KEY` | No | — | Raw admin key seeded into Redis idempotently on startup |
+| `SPARSE_ENABLED` | No | `true` | Enable/disable sparse channel |
+| `LLM_GUARD_INPUT_ENABLED` | No | `true` | Enable/disable input prompt scanning |
+| `LLM_GUARD_OUTPUT_ENABLED` | No | `true` | Enable/disable output groundedness scanning |
+| `CHUNK_MAX_TOKENS` | No | `512` | Max tokens per chunk |
+| `CACHE_TTL_ANSWER` | No | `3600` | Answer cache TTL (seconds) |
+
+## Running Tests
+
+```bash
+# Install dev dependencies
+uv sync
+
+# Run all tests
+uv run pytest tests/ -v
+
+# Lint
+uv run ruff check src/ tests/
+```
+
+## Troubleshooting
+
+| Issue | Cause | Fix |
+|-------|-------|-----|
+| App crashes on start | Missing required env vars | Ensure all 6 required keys are in `.env` |
+| Bifrost call fails "no keys found" | API key env var not set, or model not in explicit allowlist | Check `docker/bifrost/config.json` model lists and that all three keys (`OPENAI_API_KEY`, `MESH_API_KEY`, `COHERE_API_KEY`) are in `.env` |
+| SPLADE 401 on load | Gated HuggingFace repo | Set `HUGGINGFACE_TOKEN=hf_...` in `.env` |
+| SPLADE OOM on low-RAM machines | SPLADE model loads ~1 GB into memory | Set `SPARSE_ENABLED=false` in `.env` |
+| LLM Guard container killed | OOM — too many NLP models loaded | Memory capped at 4 GB in compose; reduce further if needed |
+| LLM Guard timeout (ReadTimeout) | NLI inference slow on CPU | Disable output scan: `LLM_GUARD_OUTPUT_ENABLED=false` |
+| Ingest stuck at `embedding_sparse` | First SPLADE run downloads model (~500 MB) | Wait; subsequent runs use cached model |
+| Cache misses after version flip | Expected — version hash changes | Normal behavior; cache rebuilds on next query |
+
+## Low-Memory Mode
+
+For machines with <16 GB RAM, set in `.env`:
+
+```bash
+SPARSE_ENABLED=false
+LLM_GUARD_OUTPUT_ENABLED=false
+```
+
+This skips sparse embedding and output scanning entirely. Dense-only retrieval with input-only guard scanning.
+
+## Project Structure
+
+```
+src/app/
+├── api/                    # FastAPI routes, schemas, middleware
+│   ├── routers/            # ingest, query, documents, health, demo
+│   ├── services/           # QueryService orchestration
+│   └── schemas.py          # Pydantic request/response models
+├── cache/                  # Redis cache (3-tier TTL)
+├── core/                   # Settings, types, errors
+├── generation/             # Grounded LLM generation
+├── frontend/               # Minimal static demo UI served at /demo
+├── gateway/                # Bifrost client (embeddings + chat + rerank — all providers)
+├── ingestion/              # Parser, chunker, embedders, indexer, jobs
+├── observability/          # Logfire spans, structlog config
+├── retrieval/              # Hybrid Qdrant retriever, Cohere reranker
+├── security/               # LLM Guard client (input/output)
+└── versioning/             # Document version manager
+```

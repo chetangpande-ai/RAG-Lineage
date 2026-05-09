@@ -1,0 +1,27 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+.env
+agent_session/
+
+# Eval results (generated at runtime)
+eval-results/
+
+# Local planning and reference docs
+docs/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+experiment/
+samples/
+output/
